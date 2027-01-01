@@ -108,8 +108,22 @@
     .btn-print:hover { background: var(--cl-red-dark); }
     .btn-lock { background: #0F172A; color: #FFFFFF; }
     .btn-lock.unlocked { background: #0F766E; }
+    .btn-secondary { background: #E2E8F0; color: var(--cl-dark); }
     .btn-add { background: #E2E8F0; color: var(--cl-dark); padding: 2px 7px; font-size: 0.68rem; }
     .btn-del { background: #FEE2E2; color: #991B1B; padding: 2px 6px; font-size: 0.66rem; }
+
+    .status-strip {
+      padding: 5px 14px;
+      background: #F8FAFC;
+      border-bottom: 1px solid var(--cl-border);
+      font-size: 0.72rem;
+      color: var(--cl-slate);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
 
     /* Meta & Shift Totals */
     .meta-bar {
@@ -351,7 +365,7 @@
       @page { size: A4 portrait; margin: 6mm; }
       body { padding: 0; background: #FFFFFF; }
       .sheet { box-shadow: none; border: 1px solid #CBD5E1; max-width: 100%; }
-      .toolbar, .btn-add, .btn-del, .col-del, .modal-backdrop { display: none !important; }
+      .toolbar, .status-strip, .btn-add, .btn-del, .col-del, .modal-backdrop { display: none !important; }
       .name-input { border-color: transparent !important; background: transparent !important; color: #0F172A !important; }
       select.work-sel { border: none !important; appearance: none; -webkit-appearance: none; background: transparent !important; font-weight: 700; }
       th, td { padding: 2.5px 5px !important; font-size: 0.7rem !important; }
@@ -372,9 +386,17 @@
       </div>
 
       <div class="toolbar">
+        <button type="button" class="btn-secondary" onclick="exportRoster()">Backup Roster</button>
+        <button type="button" class="btn-secondary" onclick="triggerImportRoster()">Restore Roster</button>
+        <input type="file" id="importRosterFile" accept="application/json" style="display:none;" onchange="importRoster(event)" />
         <button type="button" class="btn-lock" id="pinLockBtn" onclick="togglePinLock()">Duty Manager PIN: Locked</button>
         <button type="button" class="btn-print" onclick="window.print()">Print PDF (A4 Portrait)</button>
       </div>
+    </div>
+
+    <div class="status-strip">
+      <span id="rosterStatus">Roster locked — stays saved across days until unlocked with PIN.</span>
+      <span id="rosterCount">0 staff saved</span>
     </div>
 
     <div class="meta-bar">
@@ -446,7 +468,7 @@
   <div class="modal-backdrop" id="pinModal">
     <div class="modal">
       <h3>Duty Manager Authorization</h3>
-      <p style="font-size:0.76rem;color:#64748B;">Enter PIN to add, edit, or remove staff names.</p>
+      <p style="font-size:0.76rem;color:#64748B;">Enter PIN to add, edit, restore, or remove staff names.</p>
       <input type="password" id="pinInput" class="pin-input" maxlength="4" inputmode="numeric" placeholder="••••" />
       <div class="pin-error" id="pinError"></div>
       <div class="modal-actions">
@@ -458,7 +480,8 @@
 
   <script>
     const DUTY_MANAGER_PIN = "1234";
-    const ROSTER_KEY = "cl_grandwest_gratuities_roster_v1";
+    const ROSTER_KEY = "cl_grandwest_gratuities_roster_v2";
+    const LEGACY_ROSTER_KEY = "cl_grandwest_gratuities_roster_v1";
 
     const CATEGORIES = [
       { id: "cl_chefs", label: "City Lodge Chefs" },
@@ -469,22 +492,50 @@
     ];
 
     let managerUnlocked = false;
+    let pendingPinAction = null;
     let roster = loadRoster();
 
-    function loadRoster() {
-      try {
-        const saved = JSON.parse(localStorage.getItem(ROSTER_KEY));
-        if (saved && typeof saved === "object") return saved;
-      } catch {}
-      const empty = {};
+    function normalizeRoster(data) {
+      const normalized = {};
       CATEGORIES.forEach(c => {
-        empty[c.id] = ["", "", ""];
+        const arr = Array.isArray(data?.[c.id]) ? data[c.id] : [];
+        normalized[c.id] = arr.map(x => String(x ?? ""));
       });
+      return normalized;
+    }
+
+    function loadRoster() {
+      for (const key of [ROSTER_KEY, LEGACY_ROSTER_KEY]) {
+        try {
+          const raw = localStorage.getItem(key);
+          if (!raw) continue;
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object") {
+            const normalized = normalizeRoster(parsed);
+            localStorage.setItem(ROSTER_KEY, JSON.stringify(normalized));
+            return normalized;
+          }
+        } catch {}
+      }
+      const empty = {};
+      CATEGORIES.forEach(c => { empty[c.id] = ["", "", ""]; });
       return empty;
     }
 
     function saveRoster() {
       localStorage.setItem(ROSTER_KEY, JSON.stringify(roster));
+      updateRosterStatus();
+    }
+
+    function updateRosterStatus() {
+      const totalNames = CATEGORIES.reduce(
+        (sum, c) => sum + (roster[c.id] || []).filter(n => n.trim().length > 0).length,
+        0
+      );
+      document.getElementById("rosterCount").textContent = `${totalNames} staff saved`;
+      document.getElementById("rosterStatus").textContent = managerUnlocked
+        ? "Roster unlocked — edits save automatically; click PIN button to lock."
+        : "Roster locked — stays saved across days until unlocked with PIN.";
     }
 
     function formatCents(cents) {
@@ -552,6 +603,7 @@
       });
 
       tbody.innerHTML = html;
+      updateRosterStatus();
       recalc();
     }
 
@@ -567,6 +619,11 @@
 
     function addMember(catId) {
       if (!managerUnlocked) {
+        pendingPinAction = () => {
+          roster[catId].push("");
+          saveRoster();
+          renderRoster();
+        };
         openPin();
         return;
       }
@@ -577,12 +634,60 @@
 
     function removeMember(catId, idx) {
       if (!managerUnlocked) {
+        pendingPinAction = () => {
+          roster[catId].splice(idx, 1);
+          saveRoster();
+          renderRoster();
+        };
         openPin();
         return;
       }
       roster[catId].splice(idx, 1);
       saveRoster();
       renderRoster();
+    }
+
+    function exportRoster() {
+      const payload = {
+        hotel: "City Lodge Hotel GrandWest",
+        exportedAt: new Date().toISOString(),
+        roster
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "grandwest-gratuities-roster.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function triggerImportRoster() {
+      if (!managerUnlocked) {
+        pendingPinAction = () => document.getElementById("importRosterFile").click();
+        openPin();
+        return;
+      }
+      document.getElementById("importRosterFile").click();
+    }
+
+    function importRoster(event) {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(String(reader.result || "{}"));
+          roster = normalizeRoster(parsed.roster || parsed);
+          saveRoster();
+          renderRoster();
+          alert("Roster restored and saved.");
+        } catch {
+          alert("Could not read that backup file.");
+        }
+        event.target.value = "";
+      };
+      reader.readAsText(file);
     }
 
     function recalc() {
@@ -639,17 +744,19 @@
 
     function togglePinLock() {
       if (managerUnlocked) {
+        saveRoster();
         managerUnlocked = false;
         updateLockBtn();
         renderRoster();
       } else {
+        pendingPinAction = null;
         openPin();
       }
     }
 
     function updateLockBtn() {
       const btn = document.getElementById("pinLockBtn");
-      btn.textContent = managerUnlocked ? "Duty Manager PIN: Unlocked" : "Duty Manager PIN: Locked";
+      btn.textContent = managerUnlocked ? "Duty Manager PIN: Unlocked (Click to Lock)" : "Duty Manager PIN: Locked";
       btn.classList.toggle("unlocked", managerUnlocked);
     }
 
@@ -661,15 +768,21 @@
     }
 
     function closePin() {
+      pendingPinAction = null;
       document.getElementById("pinModal").classList.remove("open");
     }
 
     function verifyPin() {
       if (document.getElementById("pinInput").value.trim() === DUTY_MANAGER_PIN) {
         managerUnlocked = true;
+        const action = pendingPinAction;
         closePin();
         updateLockBtn();
-        renderRoster();
+        if (typeof action === "function") {
+          action();
+        } else {
+          renderRoster();
+        }
       } else {
         document.getElementById("pinError").textContent = "Incorrect Duty Manager PIN.";
       }
